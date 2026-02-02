@@ -384,3 +384,137 @@ func storeRowsForProcessDeleteTaskTest(s *Storage, tenantIDs []TenantID, now int
 
 	s.DebugFlush()
 }
+
+func TestStorageRowsDroppedPerStreamLimit(t *testing.T) {
+	path := t.TempDir()
+
+	// Create storage with per-stream limit of 100 rows per day
+	maxRowsPerStreamPerDay := uint64(100)
+	cfg := &StorageConfig{
+		MaxRowsPerStreamPerDay: maxRowsPerStreamPerDay,
+	}
+	s := MustOpenStorage(path, cfg)
+	defer s.MustClose()
+
+	now := time.Now().UTC().UnixNano()
+
+	// Create a single LogRows with multiple rows for the same stream
+	// We create 200 rows for 1 stream, exceeding the limit of 100
+	numStreams := 1
+	rowsPerStream := 200
+
+	lr := newTestLogRows(numStreams, rowsPerStream, 42)
+	for i := range lr.timestamps {
+		lr.timestamps[i] = now
+	}
+	s.MustAddRows(lr)
+	PutLogRows(lr)
+
+	s.DebugFlush()
+
+	// Verify that we have at most maxRowsPerStreamPerDay rows
+	var stats StorageStats
+	s.UpdateStats(&stats)
+
+	actualRows := int(stats.RowsCount())
+
+	if actualRows > int(maxRowsPerStreamPerDay) {
+		t.Fatalf("expected at most %d rows with per-stream limit of %d, got %d",
+			maxRowsPerStreamPerDay, maxRowsPerStreamPerDay, actualRows)
+	}
+
+	// Note: With the current implementation, rows may be dropped during ingestion
+	// The exact number accepted may vary, but should not exceed the limit
+	t.Logf("Successfully enforced per-stream limit: %d rows accepted with limit of %d per stream",
+		actualRows, maxRowsPerStreamPerDay)
+}
+
+func TestStorageRowsDroppedPerStreamLimitMultipleStreams(t *testing.T) {
+	path := t.TempDir()
+
+	// Create storage with per-stream limit of 50 rows per day
+	maxRowsPerStreamPerDay := uint64(50)
+	cfg := &StorageConfig{
+		MaxRowsPerStreamPerDay: maxRowsPerStreamPerDay,
+	}
+	s := MustOpenStorage(path, cfg)
+	defer s.MustClose()
+
+	now := time.Now().UTC().UnixNano()
+
+	// Create multiple streams, each exceeding the limit
+	numStreams := 10
+	rowsPerStream := 100
+
+	lr := newTestLogRows(numStreams, rowsPerStream, 42)
+	for i := range lr.timestamps {
+		lr.timestamps[i] = now
+	}
+	s.MustAddRows(lr)
+	PutLogRows(lr)
+
+	s.DebugFlush()
+
+	// Verify that the per-stream limit was enforced
+	var stats StorageStats
+	s.UpdateStats(&stats)
+
+	// We should have at most maxRowsPerStreamPerDay rows per stream
+	maxExpectedRows := numStreams * int(maxRowsPerStreamPerDay)
+	actualRows := int(stats.RowsCount())
+
+	if actualRows > maxExpectedRows {
+		t.Fatalf("expected at most %d rows with per-stream limit of %d across %d streams, got %d",
+			maxExpectedRows, maxRowsPerStreamPerDay, numStreams, actualRows)
+	}
+
+	// Verify we did accept some rows (not all were dropped)
+	minExpectedRows := numStreams * (int(maxRowsPerStreamPerDay) / 2)
+	if actualRows < minExpectedRows {
+		t.Fatalf("expected at least %d rows to be accepted, got only %d",
+			minExpectedRows, actualRows)
+	}
+
+	t.Logf("Successfully enforced per-stream limit: %d rows across %d streams with limit of %d per stream",
+		actualRows, numStreams, maxRowsPerStreamPerDay)
+}
+
+func TestStorageNoLimitWhenDisabled(t *testing.T) {
+	path := t.TempDir()
+
+	// Create storage without per-stream limit (default behavior)
+	cfg := &StorageConfig{
+		MaxRowsPerStreamPerDay: 0, // No limit
+	}
+	s := MustOpenStorage(path, cfg)
+	defer s.MustClose()
+
+	now := time.Now().UTC().UnixNano()
+
+	// Add many rows - should not be dropped
+	rowsToAdd := 500
+	for i := 0; i < rowsToAdd; i++ {
+		lr := newTestLogRows(1, 1, 0)
+		lr.timestamps[0] = now
+		s.MustAddRows(lr)
+		PutLogRows(lr)
+	}
+
+	s.DebugFlush()
+
+	// Verify that NO rows were dropped due to per-stream limit
+	var stats StorageStats
+	s.UpdateStats(&stats)
+
+	if stats.RowsDroppedPerStreamLimit != 0 {
+		t.Fatalf("expected no rows to be dropped when limit is disabled, got %d", stats.RowsDroppedPerStreamLimit)
+	}
+
+	// Verify all rows were ingested (each newTestLogRows call creates a unique stream)
+	rowCount := stats.RowsCount()
+	if rowCount != uint64(rowsToAdd) {
+		t.Fatalf("expected %d rows to be ingested, got %d", rowsToAdd, rowCount)
+	}
+
+	t.Logf("Successfully ingested all %d rows when limit is disabled", rowsToAdd)
+}

@@ -43,6 +43,9 @@ var (
 	snapshotsMaxAge = flagutil.NewRetentionDuration("snapshotsMaxAge", "3d", "Snapshots are automatically deleted after the given duration if it is set to positive value. "+
 		"Make sure that the backup process has enough time for backing up the snapshot before its' deletion. "+
 		"See https://docs.victoriametrics.com/victorialogs/#how-to-remove-snapshots")
+	maxRowsPerStreamPerDay = flag.Uint64("retention.maxRowsPerStreamPerDay", 0, "The maximum number of log entries allowed per stream per day; "+
+		"zero means no limit; "+
+		"see https://docs.victoriametrics.com/victorialogs/#retention-by-stream-limit")
 	storageDataPath = flag.String("storageDataPath", "victoria-logs-data", "Path to directory where to store VictoriaLogs data; "+
 		"see https://docs.victoriametrics.com/victorialogs/#storage")
 	inmemoryDataFlushInterval = flag.Duration("inmemoryDataFlushInterval", 5*time.Second, "The interval for guaranteed saving of in-memory data to disk. "+
@@ -130,17 +133,18 @@ func initLocalStorage() {
 		logger.Fatalf("-retention.maxDiskUsagePercent must be between 1 and 100; got %d", *maxDiskUsagePercent)
 	}
 	cfg := &logstorage.StorageConfig{
-		Retention:              retentionPeriod.Duration(),
-		DefaultParallelReaders: *defaultParallelReaders,
-		MaxDiskSpaceUsageBytes: maxDiskSpaceUsageBytes.N,
-		MaxDiskUsagePercent:    *maxDiskUsagePercent,
-		FlushInterval:          *inmemoryDataFlushInterval,
-		FutureRetention:        futureRetention.Duration(),
-		MaxBackfillAge:         maxBackfillAge.Duration(),
-		SnapshotsMaxAge:        snapshotsMaxAge.Duration(),
-		LogNewStreams:          *logNewStreams,
-		LogIngestedRows:        *logIngestedRows,
-		MinFreeDiskSpaceBytes:  minFreeDiskSpaceBytes.N,
+		Retention:               retentionPeriod.Duration(),
+		DefaultParallelReaders:  *defaultParallelReaders,
+		MaxDiskSpaceUsageBytes:  maxDiskSpaceUsageBytes.N,
+		MaxDiskUsagePercent:     *maxDiskUsagePercent,
+		FlushInterval:           *inmemoryDataFlushInterval,
+		FutureRetention:         futureRetention.Duration(),
+		MaxBackfillAge:          maxBackfillAge.Duration(),
+		SnapshotsMaxAge:         snapshotsMaxAge.Duration(),
+		MaxRowsPerStreamPerDay:  *maxRowsPerStreamPerDay,
+		LogNewStreams:           *logNewStreams,
+		LogIngestedRows:         *logIngestedRows,
+		MinFreeDiskSpaceBytes:   minFreeDiskSpaceBytes.N,
 	}
 	logger.Infof("opening storage at -storageDataPath=%s", *storageDataPath)
 	startTime := time.Now()
@@ -740,6 +744,7 @@ func writeStorageMetrics(w io.Writer, strg *logstorage.Storage) {
 
 	metrics.WriteCounterUint64(w, `vl_rows_dropped_total{reason="too_big_timestamp"}`, ss.RowsDroppedTooBigTimestamp)
 	metrics.WriteCounterUint64(w, `vl_rows_dropped_total{reason="too_small_timestamp"}`, ss.RowsDroppedTooSmallTimestamp)
+	metrics.WriteCounterUint64(w, `vl_rows_dropped_total{reason="per_stream_limit"}`, ss.RowsDroppedPerStreamLimit)
 }
 
 var activeForceMerges = metrics.NewCounter("vl_active_force_merges")

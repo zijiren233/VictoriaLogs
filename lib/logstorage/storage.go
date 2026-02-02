@@ -29,6 +29,9 @@ type StorageStats struct {
 	// RowsDroppedTooSmallTimestamp is the number of rows dropped during data ingestion because their timestamp is smaller than the minimum allowed.
 	RowsDroppedTooSmallTimestamp uint64
 
+	// RowsDroppedPerStreamLimit is the number of rows dropped during data ingestion because the per-stream per-day limit was exceeded.
+	RowsDroppedPerStreamLimit uint64
+
 	// PartitionsCount is the number of partitions in the storage.
 	PartitionsCount uint64
 
@@ -109,12 +112,19 @@ type StorageConfig struct {
 	//
 	// This can be useful for debugging of data ingestion.
 	LogIngestedRows bool
+
+	// MaxRowsPerStreamPerDay is the maximum number of log entries allowed per stream per day.
+	//
+	// Zero means no limit.
+	// See https://docs.victoriametrics.com/victorialogs/#retention-by-stream-limit
+	MaxRowsPerStreamPerDay uint64
 }
 
 // Storage is the storage for log entries.
 type Storage struct {
-	rowsDroppedTooBigTimestamp   atomic.Uint64
-	rowsDroppedTooSmallTimestamp atomic.Uint64
+	rowsDroppedTooBigTimestamp    atomic.Uint64
+	rowsDroppedTooSmallTimestamp  atomic.Uint64
+	rowsDroppedPerStreamLimit     atomic.Uint64
 
 	// path is the path to the Storage directory
 	path string
@@ -159,6 +169,9 @@ type Storage struct {
 
 	// logIngestedRows instructs to log all the ingested log entries if it is set to true
 	logIngestedRows bool
+
+	// maxRowsPerStreamPerDay is the per-stream per-day limit for log entries
+	maxRowsPerStreamPerDay uint64
 
 	// flockF is a file, which makes sure that the Storage is opened by a single process
 	flockF *os.File
@@ -656,19 +669,20 @@ func MustOpenStorage(path string, cfg *StorageConfig) *Storage {
 	deleteTasks := mustReadDeleteTasksFromFile(deleteTasksPath)
 
 	s := &Storage{
-		path:                   path,
-		retention:              retention,
-		defaultParallelReaders: cfg.DefaultParallelReaders,
-		maxDiskSpaceUsageBytes: cfg.MaxDiskSpaceUsageBytes,
-		maxDiskUsagePercent:    cfg.MaxDiskUsagePercent,
-		flushInterval:          flushInterval,
-		futureRetention:        futureRetention,
-		maxBackfillAge:         maxBackfillAge,
-		snapshotsMaxAge:        cfg.SnapshotsMaxAge,
-		minFreeDiskSpaceBytes:  minFreeDiskSpaceBytes,
-		logIngestedRows:        cfg.LogIngestedRows,
-		flockF:                 flockF,
-		stopCh:                 make(chan struct{}),
+		path:                     path,
+		retention:                retention,
+		defaultParallelReaders:   cfg.DefaultParallelReaders,
+		maxDiskSpaceUsageBytes:   cfg.MaxDiskSpaceUsageBytes,
+		maxDiskUsagePercent:      cfg.MaxDiskUsagePercent,
+		flushInterval:            flushInterval,
+		futureRetention:          futureRetention,
+		maxBackfillAge:           maxBackfillAge,
+		snapshotsMaxAge:          cfg.SnapshotsMaxAge,
+		minFreeDiskSpaceBytes:    minFreeDiskSpaceBytes,
+		maxRowsPerStreamPerDay:   cfg.MaxRowsPerStreamPerDay,
+		logIngestedRows:          cfg.LogIngestedRows,
+		flockF:                   flockF,
+		stopCh:                   make(chan struct{}),
 
 		streamIDCache:     streamIDCache,
 		filterStreamCache: filterStreamCache,
@@ -1296,6 +1310,7 @@ func (s *Storage) getPartitionForWriting(day int64) *partitionWrapper {
 func (s *Storage) UpdateStats(ss *StorageStats) {
 	ss.RowsDroppedTooBigTimestamp += s.rowsDroppedTooBigTimestamp.Load()
 	ss.RowsDroppedTooSmallTimestamp += s.rowsDroppedTooSmallTimestamp.Load()
+	ss.RowsDroppedPerStreamLimit += s.rowsDroppedPerStreamLimit.Load()
 	if s.maxDiskSpaceUsageBytes > 0 {
 		ss.MaxDiskSpaceUsageBytes = s.maxDiskSpaceUsageBytes
 	} else {

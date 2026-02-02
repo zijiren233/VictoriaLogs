@@ -37,6 +37,10 @@ type partition struct {
 	// ddb is the datadb used for the given partition
 	ddb *datadb
 
+	// sc is the stream counter for per-stream per-day limits
+	// It is nil if per-stream limits are disabled
+	sc *streamCounter
+
 	// The snapshotLock prevents from concurrent creation of snapshots,
 	// since this may result in snapshots without recently added data,
 	// which may be in the process of flushing to disk by concurrently running
@@ -110,6 +114,19 @@ func mustOpenPartition(s *Storage, path string) *partition {
 
 	pt.ddb = mustOpenDatadb(pt, datadbPath, s.flushInterval)
 
+	// Initialize stream counter if per-stream limits are enabled
+	if s.maxRowsPerStreamPerDay > 0 {
+		counterPath := filepath.Join(path, counterdbDirname)
+		isCounterDBExist := fs.IsPathExist(counterPath)
+		if !isCounterDBExist {
+			// First time enabling the feature for this partition
+			mustCreateStreamCounter(counterPath)
+			logger.Infof("partition %s: stream counter created (first time enabling -retention.maxRowsPerStreamPerDay)",
+				name)
+		}
+		pt.sc = mustOpenStreamCounter(counterPath, name, s.flushInterval)
+	}
+
 	return pt
 }
 
@@ -127,12 +144,28 @@ func mustClosePartition(pt *partition) {
 	mustCloseDatadb(pt.ddb)
 	pt.ddb = nil
 
+	// Close stream counter
+	if pt.sc != nil {
+		pt.sc.MustClose()
+		pt.sc = nil
+	}
+
 	pt.name = ""
 	pt.path = ""
 	pt.s = nil
 }
 
 func (pt *partition) mustAddRows(lr *LogRows) {
+	// Filter rows by per-stream limit if enabled
+	maxRows := pt.s.maxRowsPerStreamPerDay
+	if maxRows > 0 {
+		lr = pt.filterRowsByLimit(lr, maxRows)
+		if len(lr.timestamps) == 0 {
+			// All rows were dropped due to limit
+			return
+		}
+	}
+
 	// Register rows in indexdb
 	var pendingRows []int
 	streamIDs := lr.streamIDs
@@ -188,6 +221,69 @@ func (pt *partition) logIngestedRows(lr *LogRows) {
 		s := lr.GetRowString(i)
 		logger.Infof("partition %s: new log entry %s", pt.path, s)
 	}
+}
+
+// filterRowsByLimit filters rows based on per-stream per-day limit.
+// It returns a new LogRows containing only rows that are within the limit.
+func (pt *partition) filterRowsByLimit(lr *LogRows, maxRows uint64) *LogRows {
+	// Parse day from partition name
+	day, err := getPartitionDayFromName(pt.name)
+	if err != nil {
+		logger.Panicf("FATAL: invalid partition name %q: %s", pt.name, err)
+	}
+
+	// Track which (streamID, day) pairs have exceeded the limit
+	exceeded := make(map[string]struct{})
+	var rowsToKeep []int
+
+	streamIDs := lr.streamIDs
+	timestamps := lr.timestamps
+
+	for i := range timestamps {
+		streamID := &streamIDs[i]
+
+		// Check if this (streamID, day) has already exceeded the limit
+		streamIDStr := streamID.String()
+		key := fmt.Sprintf("%s:%d", streamIDStr, day)
+		if _, exceeded := exceeded[key]; exceeded {
+			// Already exceeded, skip this row
+			pt.s.rowsDroppedPerStreamLimit.Add(1)
+			continue
+		}
+
+		// Check if increment is allowed
+		allowed, _ := pt.sc.IncIfAllowed(streamID, day, maxRows)
+		if allowed {
+			rowsToKeep = append(rowsToKeep, i)
+		} else {
+			// Mark this (streamID, day) as exceeded
+			exceeded[key] = struct{}{}
+			pt.s.rowsDroppedPerStreamLimit.Add(1)
+		}
+	}
+
+	if len(rowsToKeep) == len(lr.timestamps) {
+		// No rows were filtered, return original
+		return lr
+	}
+
+	// Create filtered LogRows by copying only the rows to keep
+	// We need to preserve the original structure for compatibility
+	filteredLR := &LogRows{
+		timestamps:          make([]int64, 0, len(rowsToKeep)),
+		streamIDs:           make([]streamID, 0, len(rowsToKeep)),
+		streamTagsCanonicals: make([]string, 0, len(rowsToKeep)),
+		rows:                make([][]Field, 0, len(rowsToKeep)),
+	}
+
+	for _, idx := range rowsToKeep {
+		filteredLR.timestamps = append(filteredLR.timestamps, lr.timestamps[idx])
+		filteredLR.streamIDs = append(filteredLR.streamIDs, lr.streamIDs[idx])
+		filteredLR.streamTagsCanonicals = append(filteredLR.streamTagsCanonicals, lr.streamTagsCanonicals[idx])
+		filteredLR.rows = append(filteredLR.rows, lr.rows[idx])
+	}
+
+	return filteredLR
 }
 
 func (pt *partition) hasStreamIDInCache(sid *streamID) bool {
